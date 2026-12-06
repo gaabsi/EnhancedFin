@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EnhancedFin.Configuration;
+using MediaBrowser.Controller.Configuration;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -118,27 +119,37 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
         [property: JsonPropertyName("external_ids")] TmdbExternalIds? ExternalIds = null)
     {
         /// <summary>
-        /// Logo à retenir, par ordre de préférence : français hors Québec, anglais,
-        /// sans langue, puis québécois. Un logo `fr-CA` porte le titre québécois
-        /// (« La note américaine » pour Killers of the Flower Moon), alors que la
-        /// France garde souvent le titre original : l'anglais passe donc avant lui.
-        /// Un logo, même québécois, vaut mieux que pas de logo — la fiche
-        /// retomberait sinon sur le titre en texte. TMDB trie par note : `Find`
-        /// rend le mieux noté de chaque catégorie.
+        /// Logo à retenir, par ordre de préférence : langue du serveur dans son pays,
+        /// anglais, sans langue, langue du serveur d'un autre pays, puis le premier venu.
+        /// Une variante d'un autre pays porte souvent un titre local (un logo `fr-CA` :
+        /// « La note américaine » pour Killers of the Flower Moon, quand la France garde
+        /// le titre original) : l'anglais passe donc avant elle. Un logo, même d'un autre
+        /// pays, vaut mieux que pas de logo — la fiche retomberait sinon sur le titre en
+        /// texte. TMDB trie par note : `Find` rend le mieux noté de chaque catégorie.
+        ///
+        /// Parametres :
+        /// - language (string) : langue des métadonnées du serveur (`fr-FR`, `en`…)
+        ///
+        /// Output :
+        /// - path (string?) : chemin TMDB du logo, null s'il n'y en a aucun
         /// </summary>
-        public string? LogoPath
+        public string? logo_path(string language)
         {
-            get
-            {
-                var logos = Images?.Logos;
-                if (logos is null || logos.Count == 0) return null;
+            var logos = Images?.Logos;
+            if (logos is null || logos.Count == 0) return null;
 
-                return logos.Find(l => l.Language == "fr" && l.Country != "CA")?.FilePath
-                    ?? logos.Find(l => l.Language == "en")?.FilePath
-                    ?? logos.Find(l => l.Language is null)?.FilePath
-                    ?? logos.Find(l => l.Language == "fr")?.FilePath
-                    ?? logos[0].FilePath;
-            }
+            var parts = language.Split('-');
+            var lang = parts[0];
+            var country = parts.Length > 1 ? parts[1] : null;
+            bool same_lang(TmdbImage l) => string.Equals(l.Language, lang, StringComparison.OrdinalIgnoreCase);
+            bool other_country(TmdbImage l) => country is not null && l.Country is not null
+                && !string.Equals(l.Country, country, StringComparison.OrdinalIgnoreCase);
+
+            return logos.Find(l => same_lang(l) && !other_country(l))?.FilePath
+                ?? logos.Find(l => l.Language == "en")?.FilePath
+                ?? logos.Find(l => l.Language is null)?.FilePath
+                ?? logos.Find(same_lang)?.FilePath
+                ?? logos[0].FilePath;
         }
 
         /// <summary>Titre affichable : TMDB le nomme `title` pour un film, `name` pour une série.</summary>
@@ -370,12 +381,43 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
         /// </summary>
         private static readonly TimeSpan _trending_ttl = TimeSpan.FromHours(1);
 
+        private readonly IServerConfigurationManager _config;
         private readonly ILogger<TmdbClient> _logger;
 
-        public TmdbClient(ILogger<TmdbClient> logger)
+        public TmdbClient(IServerConfigurationManager config, ILogger<TmdbClient> logger)
         {
+            _config = config;
             _logger = logger;
         }
+
+        /// <summary>
+        /// Langue des métadonnées réglée dans Jellyfin (tableau de bord → Général), au format
+        /// TMDB : `fr` + `FR` → `fr-FR`. Relue à chaque appel, sans redémarrage ; mais les
+        /// réponses déjà en cache et les fiches déjà en base restent dans l'ancienne langue
+        /// jusqu'à leur rafraîchissement. Sans réglage, `en-US`.
+        ///
+        /// Output :
+        /// - language (string) : langue au format `langue-PAYS`
+        /// </summary>
+        public string MetadataLanguage
+        {
+            get
+            {
+                var language = _config.Configuration.PreferredMetadataLanguage;
+                if (string.IsNullOrWhiteSpace(language)) return "en-US";
+
+                var country = _config.Configuration.MetadataCountryCode;
+                return string.IsNullOrWhiteSpace(country) ? language : $"{language}-{country.ToUpperInvariant()}";
+            }
+        }
+
+        /// <summary>Langue des métadonnées du serveur sans le pays (`fr-FR` → `fr`).</summary>
+        private string MetadataLanguageCode => MetadataLanguage.Split('-')[0];
+
+        /// <summary>
+        /// Serveur réglé en anglais : les replis `en-US` redemanderaient la même chose.
+        /// </summary>
+        private bool IsEnglishServer => string.Equals(MetadataLanguageCode, "en", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// URL complète d'une image TMDB.
@@ -482,7 +524,8 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
             // `append_to_response` évite un second aller-retour : les logos arrivent
             // avec la fiche. `include_image_language` est indispensable — sans lui
             // TMDB ne renvoie que les images de la langue demandée, et les logos
-            // sans texte (iso_639_1 = null) seraient exclus.
+            // sans texte (iso_639_1 = null) seraient exclus. Il attend des codes ISO 639-1
+            // seuls (`fr`, pas `fr-FR`) : le pays se départage ensuite dans `logo_path`.
             // Un seul aller-retour rapporte logo, casting et note.
             // Le bloc de casting diffère selon le type : `credits` pour un film,
             // `aggregate_credits` pour une série, dont le `credits` est presque
@@ -491,7 +534,7 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
             // `external_ids` : l'identifiant IMDb, que TMDB ne donne en tête de fiche que
             // pour un film.
             var with_images =
-                $"&append_to_response=images,{credits_block},external_ids&include_image_language=fr,en,null";
+                $"&append_to_response=images,{credits_block},external_ids&include_image_language={MetadataLanguageCode},en,null";
 
             // Fiche gardée quelques minutes : suivre un film la demandait deux fois de
             // suite (entrée au référentiel, puis date de sortie).
@@ -510,7 +553,7 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
                 return null;
             }
 
-            if (is_non_latin(item.DisplayTitle))
+            if (!IsEnglishServer && is_non_latin(item.DisplayTitle))
             {
                 var en = (await fetch_result<TmdbItem>($"/{media_type}/{tmdb_id}", with_images, "en-US", cancellation)).Value;
                 if (en is not null && !is_non_latin(en.DisplayTitle)) item = en;
@@ -603,13 +646,15 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
         /// Parametres :
         /// - tmdb_id (int) : identifiant TMDB de la série
         /// - season_number (int) : numéro de saison
-        /// - season (TmdbSeason) : la saison en français
+        /// - season (TmdbSeason) : la saison dans la langue du serveur
         ///
         /// Output :
-        /// - season (TmdbSeason) : la saison, complétée en anglais là où le français manque
+        /// - season (TmdbSeason) : la saison, complétée en anglais là où la traduction manque
         /// </summary>
         private async Task<TmdbSeason> with_english_episodes(int tmdb_id, int season_number, TmdbSeason season, CancellationToken cancellation)
         {
+            if (IsEnglishServer) return season;
+
             var episodes = season.Episodes ?? new List<TmdbEpisode>();
             if (!episodes.Any(e => is_generic_episode_name(e.Name) || string.IsNullOrWhiteSpace(e.Overview))) return season;
 
@@ -632,7 +677,10 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
             };
         }
 
-        /// <summary>Titre vide ou de remplissage (« Épisode 22 », « Episode 22 »).</summary>
+        /// <summary>
+        /// Titre vide ou de remplissage (« Épisode 22 », « Episode 22 »). Français et anglais
+        /// seulement : dans une autre langue de métadonnées, un titre de remplissage passe.
+        /// </summary>
         private static bool is_generic_episode_name(string? name) =>
             string.IsNullOrWhiteSpace(name)
             || Regex.IsMatch(name.Trim(), @"^(Épisode|Episode)\s*\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -770,7 +818,7 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
             }
         }
 
-        private async Task<T?> fetch<T>(string path, string extra = "", string lang = "fr-FR")
+        private async Task<T?> fetch<T>(string path, string extra = "", string? lang = null)
             where T : class
             => (await fetch_result<T>(path, extra, lang)).Value;
 
@@ -784,12 +832,12 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
         /// Parametres :
         /// - path (string) : chemin de l'API, sans la base
         /// - extra (string) : paramètres de requête supplémentaires, `&amp;…`
-        /// - lang (string) : langue demandée
+        /// - lang (string?) : langue demandée, celle des métadonnées du serveur si null
         ///
         /// Output :
         /// - result ((T?, bool)) : la réponse (null si rien) ; vrai si TMDB a répondu 404
         /// </summary>
-        private async Task<(T? Value, bool NotFound)> fetch_result<T>(string path, string extra = "", string lang = "fr-FR", CancellationToken cancellation = default)
+        private async Task<(T? Value, bool NotFound)> fetch_result<T>(string path, string extra = "", string? lang = null, CancellationToken cancellation = default)
             where T : class
         {
             var key = Plugin.Instance?.Configuration?.TmdbApiKey;
@@ -799,7 +847,7 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
                 return (null, false);
             }
 
-            var url = $"{BaseUrl}{path}?api_key={key}&language={lang}{extra}";
+            var url = $"{BaseUrl}{path}?api_key={key}&language={lang ?? MetadataLanguage}{extra}";
             try
             {
                 using var response = await _client.GetAsync(url, cancellation);

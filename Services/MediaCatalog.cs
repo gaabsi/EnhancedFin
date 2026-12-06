@@ -200,7 +200,7 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
                 cmd.Parameters.AddWithValue("$year", (object?)item.Year ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$poster", (object?)TmdbClient.image_url(item.PosterPath) ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$backdrop", (object?)TmdbClient.image_url(item.BackdropPath) ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$logo", (object?)TmdbClient.image_url(item.LogoPath) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$logo", (object?)TmdbClient.image_url(item.logo_path(_tmdb.MetadataLanguage)) ?? DBNull.Value);
 
                 // Une note à 0 signifie « personne n'a voté », pas « mauvais film ».
                 // La stocker afficherait 0/10 sur les sorties récentes.
