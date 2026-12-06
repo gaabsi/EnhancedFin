@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EnhancedFin.Configuration;
@@ -254,10 +255,24 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
         [property: JsonPropertyName("season_number")] int SeasonNumber,
         [property: JsonPropertyName("name")] string? Name = null,
         [property: JsonPropertyName("episode_count")] int? EpisodeCount = null,
-        [property: JsonPropertyName("poster_path")] string? PosterPath = null);
+        [property: JsonPropertyName("poster_path")] string? PosterPath = null,
+        // Date du premier épisode de la saison (`AAAA-MM-JJ`), absente si non annoncée.
+        [property: JsonPropertyName("air_date")] string? AirDate = null)
+    {
+        /// <summary>Saison commencée : premier épisode daté d'aujourd'hui ou avant (UTC).</summary>
+        public bool HasStarted => !string.IsNullOrWhiteSpace(AirDate)
+            && string.CompareOrdinal(AirDate, DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) <= 0;
+
+        /// <summary>Année du premier épisode, si la date est connue.</summary>
+        public int? Year => AirDate is { Length: >= 4 } date
+            && int.TryParse(date.AsSpan(0, 4), NumberStyles.None, CultureInfo.InvariantCulture, out var year)
+            ? year : null;
+    }
 
     public record TmdbTvDetail(
-        [property: JsonPropertyName("seasons")] List<TmdbSeasonRef>? Seasons);
+        [property: JsonPropertyName("seasons")] List<TmdbSeasonRef>? Seasons,
+        // Prochain épisode annoncé : sa saison est celle en cours de diffusion.
+        [property: JsonPropertyName("next_episode_to_air")] TmdbEpisode? NextEpisodeToAir = null);
 
     /// <summary>
     /// Accès à l'API TMDB.
@@ -545,6 +560,8 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
 
             var (detail, not_found) = await fetch_result<TmdbTvDetail>($"/tv/{tmdb_id}", cancellation: cancellation);
             if (detail is null && !not_found) return new List<TmdbSeasonRef>();
+            // Saison du prochain épisode (0 = aucun annoncé), lue par `get_airing_season`.
+            put($"airing|{tmdb_id}", detail?.NextEpisodeToAir?.SeasonNumber ?? 0, _season_ttl);
 
             var seasons = (detail?.Seasons ?? new List<TmdbSeasonRef>())
                 .Where(s => s.SeasonNumber > 0)
@@ -556,6 +573,69 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
             put(cache_key, seasons, seasons.Count > 0 ? _season_ttl : _miss_ttl);
             return seasons;
         }
+
+        /// <summary>
+        /// Saison du prochain épisode annoncé, rangée avec les saisons par `get_seasons`.
+        ///
+        /// Parametres :
+        /// - tmdb_id (int) : identifiant TMDB de la série
+        ///
+        /// Output :
+        /// - season (int | null) : numéro de saison, null si aucun épisode n'est annoncé
+        /// </summary>
+        public async Task<int?> get_airing_season(int tmdb_id, CancellationToken cancellation = default)
+        {
+            if (!_cache.TryGetValue($"airing|{tmdb_id}", out int season))
+            {
+                // Saisons en cache mais pas cette valeur (expirée à part) : on relit la série.
+                _cache.Remove($"seasons|{tmdb_id}");
+                await get_seasons(tmdb_id, cancellation);
+                _cache.TryGetValue($"airing|{tmdb_id}", out season);
+            }
+            return season > 0 ? season : null;
+        }
+
+        /// <summary>
+        /// Titre et synopsis anglais des épisodes que TMDB n'a pas traduits : sans traduction,
+        /// il rend « Épisode 22 » et un synopsis vide (vécu sur les animés récents). Un seul
+        /// appel de plus par saison, seulement s'il manque quelque chose.
+        ///
+        /// Parametres :
+        /// - tmdb_id (int) : identifiant TMDB de la série
+        /// - season_number (int) : numéro de saison
+        /// - season (TmdbSeason) : la saison en français
+        ///
+        /// Output :
+        /// - season (TmdbSeason) : la saison, complétée en anglais là où le français manque
+        /// </summary>
+        private async Task<TmdbSeason> with_english_episodes(int tmdb_id, int season_number, TmdbSeason season, CancellationToken cancellation)
+        {
+            var episodes = season.Episodes ?? new List<TmdbEpisode>();
+            if (!episodes.Any(e => is_generic_episode_name(e.Name) || string.IsNullOrWhiteSpace(e.Overview))) return season;
+
+            var english = (await fetch_result<TmdbSeason>($"/tv/{tmdb_id}/season/{season_number}", lang: "en-US", cancellation: cancellation)).Value;
+            if (english?.Episodes is null) return season;
+
+            var by_number = english.Episodes
+                .GroupBy(e => e.EpisodeNumber)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            return season with
+            {
+                Episodes = episodes.Select(e => by_number.TryGetValue(e.EpisodeNumber, out var en)
+                    ? e with
+                    {
+                        Name = is_generic_episode_name(e.Name) && !is_generic_episode_name(en.Name) ? en.Name : e.Name,
+                        Overview = string.IsNullOrWhiteSpace(e.Overview) ? en.Overview : e.Overview,
+                    }
+                    : e).ToList(),
+            };
+        }
+
+        /// <summary>Titre vide ou de remplissage (« Épisode 22 », « Episode 22 »).</summary>
+        private static bool is_generic_episode_name(string? name) =>
+            string.IsNullOrWhiteSpace(name)
+            || Regex.IsMatch(name.Trim(), @"^(Épisode|Episode)\s*\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         /// <summary>
         /// Épisodes d'une saison : nom, synopsis, image, date, durée.
@@ -582,6 +662,7 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
                 return null;
             }
 
+            season = await with_english_episodes(tmdb_id, season_number, season, cancellation);
             put(cache_key, season, _season_ttl);
             return season;
         }

@@ -1,3 +1,4 @@
+using System;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.EnhancedFin.Configuration
@@ -32,5 +33,20 @@ namespace Jellyfin.Plugin.EnhancedFin.Configuration
         /// appeler TMDB, et le client retire la rangée.
         /// </summary>
         public bool ShowTrending { get; set; }
+
+        /// <summary>
+        /// Cercles SyncPlay : on ne peut inviter que les membres d'un cercle partagé. Un
+        /// compte dans aucun cercle n'invite personne et n'est invité par personne. Règle
+        /// unique dans `SyncPlayCircles`.
+        /// </summary>
+        public SyncPlayCircle[] SyncPlayCircles { get; set; } = [];
+    }
+
+    /// <summary>Un cercle SyncPlay : un nom (pour la page de réglages) et ses membres.</summary>
+    public class SyncPlayCircle
+    {
+        public string Name { get; set; } = "";
+
+        public Guid[] Members { get; set; } = [];
     }
 }

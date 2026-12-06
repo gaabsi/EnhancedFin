@@ -196,8 +196,9 @@ namespace Jellyfin.Plugin.EnhancedFin.Api
 
         // GET /api/EnhancedFin/v1/media/{mediaKey}/seasons
         //
-        // Saisons d'une série, avec le nombre d'épisodes vus par l'appelant. Lecture
-        // seule : ne fait pas entrer la série au référentiel.
+        // Saisons d'une série, avec le nombre d'épisodes vus par l'appelant, l'année,
+        // l'état « en cours » et le nombre d'épisodes déjà sortis. Lecture seule : ne fait
+        // pas entrer la série au référentiel.
         [HttpGet("media/{mediaKey}/seasons")]
         [RateLimit("outbound", 60)]
         public async Task<ActionResult> seasons(string mediaKey)
@@ -208,19 +209,70 @@ namespace Jellyfin.Plugin.EnhancedFin.Api
                 return problem(400, "Clé de série invalide", "attendu : 'tv:{tmdb_id}'.");
 
             var watched = watched_count_by_season(user_id, mediaKey);
-            var items = (await _tmdb.get_seasons(parts.TmdbId))
-                .Select(s => new
+            var seasons = await with_air_dates(parts.TmdbId, await _tmdb.get_seasons(parts.TmdbId));
+            var airing = await _tmdb.get_airing_season(parts.TmdbId);
+            // Saison en cours : épisodes comptés un à un, même règle « sorti » que la liste
+            // des épisodes. Une seule saison, déjà en cache.
+            var airing_detail = airing is { } n && seasons.Any(s => s.SeasonNumber == n && s.HasStarted)
+                ? await _tmdb.get_season(parts.TmdbId, n)
+                : null;
+
+            var items = seasons
+                .Select(s =>
                 {
-                    number = s.SeasonNumber,
-                    name = s.Name,
-                    episodeCount = s.EpisodeCount,
-                    posterUrl = TmdbClient.image_url(s.PosterPath),
-                    watchedCount = watched.GetValueOrDefault(s.SeasonNumber),
+                    var is_airing = airing_detail is not null && s.SeasonNumber == airing;
+                    return new
+                    {
+                        number = s.SeasonNumber,
+                        name = s.Name,
+                        episodeCount = s.EpisodeCount,
+                        posterUrl = TmdbClient.image_url(s.PosterPath),
+                        watchedCount = watched.GetValueOrDefault(s.SeasonNumber),
+                        year = s.Year,
+                        airing = is_airing,
+                        airedCount = is_airing
+                            ? airing_detail!.Episodes?.Count(e => e.HasAired) ?? 0
+                            : s.HasStarted ? s.EpisodeCount ?? 0 : 0,
+                    };
                 })
                 .ToList();
 
             return Ok(new { mediaKey, items });
         }
+
+        /// <summary>
+        /// Complète la date des saisons que TMDB laisse vide par celle de leur premier épisode
+        /// (Naruto : saisons découpées comme les coffrets DVD, seule la 1ʳᵉ datée). Sans elle,
+        /// la saison n'a ni année ni épisode sorti. Une requête par saison concernée, en
+        /// parallèle, déjà en cache pour la liste des épisodes ; au plus
+        /// <see cref="MaxUndatedSeasons"/> par appel (borne les appels sortants qu'une série
+        /// choisie par l'appelant peut déclencher), les suivantes restent sans date.
+        ///
+        /// Parametres :
+        /// - tmdb_id (int) : série
+        /// - seasons (List&lt;TmdbSeasonRef&gt;) : saisons TMDB
+        ///
+        /// Output :
+        /// - seasons (TmdbSeasonRef[]) : mêmes saisons, dans le même ordre, datées si possible
+        /// </summary>
+        private async Task<TmdbSeasonRef[]> with_air_dates(int tmdb_id, List<TmdbSeasonRef> seasons)
+        {
+            var completed = seasons.Where(s => string.IsNullOrWhiteSpace(s.AirDate))
+                .Take(MaxUndatedSeasons).Select(s => s.SeasonNumber).ToHashSet();
+
+            return await Task.WhenAll(seasons.Select(async season =>
+            {
+                if (!completed.Contains(season.SeasonNumber)) return season;
+                var first = (await _tmdb.get_season(tmdb_id, season.SeasonNumber))?.Episodes?
+                    .Select(e => e.AirDate)
+                    .Where(date => !string.IsNullOrWhiteSpace(date))
+                    .Min(StringComparer.Ordinal);
+                return season with { AirDate = first };
+            }));
+        }
+
+        /// <summary>Saisons sans date complétées au plus par appel de `seasons`.</summary>
+        private const int MaxUndatedSeasons = 10;
 
         // GET /api/EnhancedFin/v1/media/{mediaKey}/seasons/{season}
         //

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.EnhancedFin.Services;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Controller.SyncPlay;
@@ -44,6 +45,23 @@ namespace Jellyfin.Plugin.EnhancedFin.Api
             _users = users;
         }
 
+        // GET /api/EnhancedFin/v1/syncplay/invitable
+        /// <summary>
+        /// Les comptes que l'appelant peut inviter (cercles SyncPlay), avec le strict
+        /// nécessaire : la photo se demande à Jellyfin par l'identifiant. Les cercles limitent
+        /// les **invitations** ; ils ne cachent pas la liste des comptes, que Jellyfin donne
+        /// lui-même (`/Users`) à tout compte connecté.
+        /// </summary>
+        [HttpGet("syncplay/invitable")]
+        public ActionResult invitable()
+        {
+            var me = current_user();
+            if (me is null) return not_authenticated();
+
+            return Ok(SyncPlayCircles.invitable(_users, me.Value)
+                .Select(u => new { id = u.Id.ToString("N"), name = u.Username }));
+        }
+
         // POST /api/EnhancedFin/v1/syncplay/invite — corps { groupId, userId }
         [HttpPost("syncplay/invite")]
         // Au plus 5 invitations par minute et par expéditeur, toutes cibles confondues :
@@ -60,8 +78,10 @@ namespace Jellyfin.Plugin.EnhancedFin.Api
                 return problem(400, "Requête invalide", "groupId et userId sont obligatoires.");
             if (body.userId == me.Value)
                 return problem(400, "Requête invalide", "On ne s'invite pas soi-même.");
-            if (_users.GetUserById(body.userId) is null)
-                return problem(404, "Utilisateur introuvable", "Aucun utilisateur ne porte cet identifiant.");
+            // Même règle que la liste : une app ancienne (qui liste `/Users`) est refusée ici.
+            // Un compte inconnu est aussi « hors cercle » : une seule réponse, pas de sonde.
+            if (!SyncPlayCircles.invitable(_users, me.Value).Any(u => u.Id == body.userId))
+                return problem(403, "Hors cercle", "Cette personne n'est dans aucun de vos cercles SyncPlay.");
 
             // L'expéditeur doit être dans le groupe : on ne peut pas inviter chez les autres,
             // ni au nom d'un autre (l'expéditeur vient du jeton, jamais du corps).

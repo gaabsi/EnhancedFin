@@ -77,6 +77,16 @@
                         </div>
                     </div>
 
+                    <div class="verticalSection">
+                        <h3 class="sectionTitle">SyncPlay circles</h3>
+                        <p class="fieldDescription">
+                            People can only invite members of a circle they share. An account in no circle
+                            cannot invite anyone and cannot be invited. Administrators are never listed.
+                            Circles limit invitations only: they do not hide accounts from each other.
+                        </p>
+                        <div id="SyncPlayCircles"></div>
+                        <button is="emby-button" type="button" class="raised emby-button" id="AddCircle"><span>Add a circle</span></button>
+                    </div>
                     <button is="emby-button" type="submit" class="raised button-submit block emby-button">
                         <span>Save</span>
                     </button>
@@ -98,11 +108,58 @@
                 var form = page.querySelector('#EnhancedFinConfigForm');
                 var textFields = ['TmdbApiKey', 'MdblistApiKey', 'SeerrUrl', 'SeerrApiKey'];
                 var checkFields = ['ShowTrending'];
+                // Comptes proposables dans un cercle : ni administrateurs, ni désactivés.
+                var circleUsers = [];
+                var circlesBox = page.querySelector('#SyncPlayCircles');
 
                 function field(id) {
                     return page.querySelector('#' + id);
                 }
 
+                // Les identifiants arrivent avec tirets (configuration) ou sans (API des comptes).
+                function sameId(a, b) {
+                    return a.replace(/-/g, '').toLowerCase() === b.replace(/-/g, '').toLowerCase();
+                }
+                // Un cercle = un nom, une case par compte, un bouton pour le retirer.
+                function addCircle(circle) {
+                    var box = document.createElement('div');
+                    box.className = 'enhancedfin-circle';
+                    box.style.cssText = 'margin: 1em 0; padding: 1em; border: 1px solid rgba(255,255,255,.15); border-radius: .5em;';
+                    var name = document.createElement('input');
+                    name.setAttribute('is', 'emby-input');
+                    name.className = 'enhancedfin-circle-name';
+                    name.placeholder = 'Circle name (e.g. Family)';
+                    name.value = circle.Name || '';
+                    box.appendChild(name);
+                    circleUsers.forEach(function (user) {
+                        var label = document.createElement('label');
+                        label.style.cssText = 'display: block; margin: .4em 0;';
+                        var check = document.createElement('input');
+                        check.type = 'checkbox';
+                        check.value = user.Id;
+                        check.checked = (circle.Members || []).some(function (id) { return sameId(id, user.Id); });
+                        label.appendChild(check);
+                        label.appendChild(document.createTextNode(' ' + user.Name));
+                        box.appendChild(label);
+                    });
+                    var remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.className = 'raised emby-button';
+                    remove.textContent = 'Remove this circle';
+                    remove.addEventListener('click', function () { box.remove(); });
+                    box.appendChild(remove);
+                    circlesBox.appendChild(box);
+                }
+                function readCircles() {
+                    return Array.prototype.map.call(circlesBox.querySelectorAll('.enhancedfin-circle'), function (box) {
+                        return {
+                            Name: box.querySelector('.enhancedfin-circle-name').value.trim(),
+                            Members: Array.prototype.map.call(box.querySelectorAll('input[type=checkbox]:checked'),
+                                function (check) { return check.value; })
+                        };
+                    });
+                }
+                page.querySelector('#AddCircle').addEventListener('click', function () { addCircle({}); });
                 function showResult(service, ok, message) {
                     var result = page.querySelector('[data-result="' + service + '"]');
                     result.textContent = (ok ? '✓ ' : '✗ ') + message;
@@ -112,9 +169,15 @@
 
                 page.addEventListener('pageshow', function () {
                     Dashboard.showLoadingMsg();
-                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                    Promise.all([ApiClient.getPluginConfiguration(pluginId), ApiClient.getUsers()]).then(function (results) {
+                        var config = results[0];
                         textFields.forEach(function (id) { field(id).value = config[id] || ''; });
                         checkFields.forEach(function (id) { field(id).checked = !!config[id]; });
+                        circleUsers = results[1].filter(function (user) {
+                            return !user.Policy.IsAdministrator && !user.Policy.IsDisabled;
+                        });
+                        circlesBox.innerHTML = '';
+                        (config.SyncPlayCircles || []).forEach(addCircle);
                         Dashboard.hideLoadingMsg();
                     });
                 });
@@ -148,6 +211,7 @@
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                         textFields.forEach(function (id) { config[id] = field(id).value.trim(); });
                         checkFields.forEach(function (id) { config[id] = field(id).checked; });
+                        config.SyncPlayCircles = readCircles();
                         ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
                             Dashboard.processPluginConfigurationUpdateResult(result);
                         });
