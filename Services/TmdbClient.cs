@@ -283,7 +283,21 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
     public record TmdbTvDetail(
         [property: JsonPropertyName("seasons")] List<TmdbSeasonRef>? Seasons,
         // Prochain épisode annoncé : sa saison est celle en cours de diffusion.
-        [property: JsonPropertyName("next_episode_to_air")] TmdbEpisode? NextEpisodeToAir = null);
+        [property: JsonPropertyName("next_episode_to_air")] TmdbEpisode? NextEpisodeToAir = null,
+        // État de la série : « Returning Series », « Ended », « Canceled »…
+        [property: JsonPropertyName("status")] string? Status = null)
+    {
+        /// <summary>
+        /// État de la série réduit à ce que le client affiche : « airing » (Returning Series,
+        /// In Production), « ended » (Ended, Canceled), null sinon (Planned, Pilot, inconnu).
+        /// </summary>
+        public string? SimpleStatus => Status switch
+        {
+            "Returning Series" or "In Production" => "airing",
+            "Ended" or "Canceled" => "ended",
+            _ => null,
+        };
+    }
 
     /// <summary>
     /// Accès à l'API TMDB.
@@ -605,6 +619,8 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
             if (detail is null && !not_found) return new List<TmdbSeasonRef>();
             // Saison du prochain épisode (0 = aucun annoncé), lue par `get_airing_season`.
             put($"airing|{tmdb_id}", detail?.NextEpisodeToAir?.SeasonNumber ?? 0, _season_ttl);
+            // État de la série (« » = inconnu), lu par `get_series_status`.
+            put($"status|{tmdb_id}", detail?.SimpleStatus ?? "", _season_ttl);
 
             var seasons = (detail?.Seasons ?? new List<TmdbSeasonRef>())
                 .Where(s => s.SeasonNumber > 0)
@@ -628,14 +644,47 @@ namespace Jellyfin.Plugin.EnhancedFin.Services
         /// </summary>
         public async Task<int?> get_airing_season(int tmdb_id, CancellationToken cancellation = default)
         {
-            if (!_cache.TryGetValue($"airing|{tmdb_id}", out int season))
+            var season = await series_fact<int>("airing", tmdb_id, cancellation);
+            return season > 0 ? season : null;
+        }
+
+        /// <summary>
+        /// État de la série, rangé avec les saisons par `get_seasons` (aucun appel TMDB de
+        /// plus quand les saisons sont en cache).
+        ///
+        /// Parametres :
+        /// - tmdb_id (int) : identifiant TMDB de la série
+        ///
+        /// Output :
+        /// - status (string | null) : « airing » ou « ended », null si TMDB ne le dit pas
+        /// </summary>
+        public async Task<string?> get_series_status(int tmdb_id, CancellationToken cancellation = default)
+        {
+            var status = await series_fact<string>("status", tmdb_id, cancellation);
+            return string.IsNullOrEmpty(status) ? null : status;
+        }
+
+        /// <summary>
+        /// Valeur de la fiche série rangée à côté des saisons par `get_seasons`.
+        ///
+        /// Parametres :
+        /// - name (string) : préfixe de la clé de cache (`airing`, `status`)
+        /// - tmdb_id (int) : identifiant TMDB de la série
+        ///
+        /// Output :
+        /// - value (T | default) : la valeur, default si TMDB n'a pas répondu
+        /// </summary>
+        private async Task<T?> series_fact<T>(string name, int tmdb_id, CancellationToken cancellation)
+        {
+            var key = $"{name}|{tmdb_id}";
+            if (!_cache.TryGetValue(key, out T? value))
             {
                 // Saisons en cache mais pas cette valeur (expirée à part) : on relit la série.
                 _cache.Remove($"seasons|{tmdb_id}");
                 await get_seasons(tmdb_id, cancellation);
-                _cache.TryGetValue($"airing|{tmdb_id}", out season);
+                _cache.TryGetValue(key, out value);
             }
-            return season > 0 ? season : null;
+            return value;
         }
 
         /// <summary>

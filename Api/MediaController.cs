@@ -172,6 +172,10 @@ namespace Jellyfin.Plugin.EnhancedFin.Api
                 var availability_task = MediaCatalog.split(mediaKey) is { } key
                     ? _seerr.details(key.Type, key.TmdbId)
                     : Task.FromResult<SeerrDetails?>(null);
+                // Série : en cours ou terminée, tiré de la fiche TMDB déjà lue pour les saisons.
+                var status_task = MediaCatalog.split(mediaKey) is { Type: "tv" } tv
+                    ? _tmdb.get_series_status(tv.TmdbId)
+                    : Task.FromResult<string?>(null);
 
                 // Notes RT du bloc « infos », en cache 7 jours. Un objet anonyme en
                 // camelCase, comme le reste de la route : un record sortirait en
@@ -188,6 +192,13 @@ namespace Jellyfin.Plugin.EnhancedFin.Api
                 if (await availability_task is { } availability)
                 {
                     response["seerr"] = new { status = availability.Status };
+                }
+
+                // « airing » ou « ended ». Absent si TMDB ne le dit pas (ou film) : un client
+                // plus ancien ignore le champ, un plus récent n'affiche rien.
+                if (await status_task is { } series_status)
+                {
+                    response["seriesStatus"] = series_status;
                 }
             }
 
